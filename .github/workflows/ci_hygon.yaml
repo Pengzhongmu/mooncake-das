@@ -1,0 +1,371 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+name: HCU PR Build & Test
+
+on:
+  pull_request_target:
+    branches:
+      - v0.3.14_dev
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    hcu-pr-${{ github.event.pull_request.number }}-${{ github.event.action == 'labeled' && github.event.label.name || 'run' }}
+  cancel-in-progress: true
+
+jobs:
+  authorize:
+    name: Authorize HCU CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_ci: ${{ steps.decide.outputs.run_ci }}
+    steps:
+      - name: Decide whether this event may run HCU CI
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name || '' }}
+          IS_SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          HAS_CI_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'run-hygon-ci') }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ACTOR: ${{ github.triggering_actor }}
+          INITIAL_ACTOR: ${{ github.actor }}
+        run: |
+          set -Eeuo pipefail
+          CI_LABEL="run-hygon-ci"
+          run_ci=false
+
+          is_maintainer() {
+            local permission
+            permission="$(gh api \
+              "repos/${REPO}/collaborators/${ACTOR}/permission" \
+              --jq .permission 2>/dev/null || true)"
+            # The REST `permission` field uses legacy base roles: the
+            # `maintain` role is reported as `write`.
+            case "${permission}" in
+              admin|write) return 0 ;;
+              *)
+                echo "::warning::${ACTOR} is not allowed to trigger HCU CI (repository permission: ${permission:-unknown})." >&2
+                return 1
+                ;;
+            esac
+          }
+
+          if [ "${EVENT_ACTION}" = "labeled" ]; then
+            # Only the dedicated approval label starts a new run, and only a
+            # repository maintainer may apply it.
+            if [ "${EVENT_LABEL}" = "${CI_LABEL}" ] && is_maintainer; then
+              run_ci=true
+            fi
+          elif [ "${IS_SAME_REPO}" = "true" ]; then
+            # Same-repository PRs keep running automatically; only
+            # collaborators with write access can push to those branches.
+            run_ci=true
+          else
+            # A fork author pushing new commits must not start a self-hosted
+            # run; approval is bound to a maintainer action. Re-running a
+            # workflow from the UI is also a maintainer action (and lets a
+            # maintainer validate the newest synchronize run after the label
+            # has been consumed).
+            if { [ "${HAS_CI_LABEL}" = "true" ] || [ "${RUN_ATTEMPT}" -gt 1 ]; } && is_maintainer; then
+              run_ci=true
+            fi
+          fi
+
+          echo "HCU CI requested: ${run_ci} (action=${EVENT_ACTION}, actor=${INITIAL_ACTOR}, triggering_actor=${ACTOR}, same_repo=${IS_SAME_REPO})"
+          echo "run_ci=${run_ci}" >> "${GITHUB_OUTPUT}"
+
+  build-wheels:
+    name: Build ${{ matrix.build_variant }} wheel
+    needs: authorize
+    if: needs.authorize.outputs.run_ci == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        build_variant: [standard, shca]
+    runs-on: [self-hosted, Linux, X64, hcu1]
+    timeout-minutes: 120
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.HCU_DTK_VERSION }}-ubuntu22.04-py${{ vars.PYTHON_VERSION }}
+      options: >-
+        --volume /opt/hyhal:/opt/hyhal:ro
+        --device /dev/kfd:/dev/kfd
+        --device /dev/dri:/dev/dri
+        --cap-add=SYS_PTRACE
+        --privileged
+    env:
+      CI: "false"
+      FREE_BUILD_DIR: "0"
+      DTK_VERSION: ${{ vars.HCU_DTK_VERSION }}
+    steps:
+      - name: Checkout PR source
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory '*'
+
+      - name: Build and repair ${{ matrix.build_variant }} wheel
+        shell: bash
+        env:
+          BUILD_VARIANT: ${{ matrix.build_variant }}
+        run: |
+          set -Eeuo pipefail
+          dtk_ver="${DTK_VERSION//./}"
+          export PIP_INDEX_URL="${{ vars.PYPI_URL }}/nightly/dtk${dtk_ver}/+simple/"
+          pip_host="${PIP_INDEX_URL#*://}"
+          export PIP_TRUSTED_HOST="${pip_host%%[:/]*}"
+          export RESOURCE_SERVER_URL="${{ vars.RESOURCE_SERVER_URL }}"
+          export GOPROXY="${GOPROXY:-https://goproxy.cn,https://goproxy.io,direct}"
+          set +u
+          source /opt/dtk/env.sh
+          set -u
+
+          pip install patchelf==0.14.5 ciupload
+          case "${BUILD_VARIANT}" in
+            standard) bash scripts/variant_build.sh --hylink --etcd ;;
+            shca) bash scripts/variant_build.sh --shca --hylink --etcd ;;
+            *) echo "Unknown build variant: ${BUILD_VARIANT}" >&2; exit 1 ;;
+          esac
+
+          CIUpload REPAIR \
+            --dtk_version "${dtk_ver}" \
+            --git_commit "$(git rev-parse --short=6 HEAD)" \
+            --outputdir repaired \
+            -f mooncake-wheel/dist/*.whl
+
+          wheel_count="$(find repaired -maxdepth 1 -type f -name '*.whl' | wc -l)"
+          if [ "${wheel_count}" -ne 1 ]; then
+            echo "Expected exactly one repaired ${BUILD_VARIANT} wheel, found ${wheel_count}" >&2
+            find repaired -maxdepth 1 -type f -print || true
+            exit 1
+          fi
+          ls -lh repaired/*.whl
+
+      - name: Upload ${{ matrix.build_variant }} wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcu-wheel-${{ matrix.build_variant }}
+          path: repaired/*.whl
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Cleanup build environment
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          rm -rf build repaired mooncake-wheel/dist
+
+  test-te-standard:
+    name: TE-Cross-node test standard wheel
+    needs: build-wheels
+    runs-on: [self-hosted, Linux, X64, hcu1]
+    timeout-minutes: 30
+    env:
+      HCU_TEST_IMAGE: "${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.HCU_DTK_VERSION }}-ubuntu22.04-py${{ vars.PYTHON_VERSION }}"
+      HCU_TEST_TARGET_HOST: github-nmz1
+      HCU_TEST_INITIATOR_HOST: github-nmz2
+      HCU_TEST_REMOTE_USER: github
+      HCU_CROSS_NODE_LOCK_TIMEOUT: "900"
+    steps:
+      - name: Checkout test script
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
+          path: hcu-test-source
+
+      - name: Download standard wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: hcu-wheel-standard
+          path: ${{ runner.temp }}/hcu-artifacts/standard
+
+      - name: Configure DTK pip index
+        shell: bash
+        env:
+          DTK_VERSION: ${{ vars.HCU_DTK_VERSION }}
+          PYPI_URL: ${{ vars.PYPI_URL }}
+        run: |
+          set -Eeuo pipefail
+          : "${DTK_VERSION:?missing HCU_DTK_VERSION variable}" "${PYPI_URL:?missing PYPI_URL variable}"
+          dtk_ver="${DTK_VERSION//./}"
+          index_url="${PYPI_URL%/}/nightly/dtk${dtk_ver}/+simple/"
+          pip_host="${index_url#*://}"
+          {
+            echo "PIP_INDEX_URL=${index_url}"
+            echo "PIP_TRUSTED_HOST=${pip_host%%[:/]*}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Run standard wheel te-cross-node test
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          artifact_dir="${RUNNER_TEMP}/hcu-artifacts/standard"
+          mapfile -t wheels < <(find "${artifact_dir}" -maxdepth 1 -type f -name '*.whl' -print)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "Expected exactly one standard wheel, found ${#wheels[@]}" >&2
+            exit 1
+          fi
+          bash hcu-test-source/scripts/hygon/test_hcu_standard_wheel.sh "${wheels[0]}"
+
+      - name: Upload te-cross-node test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcu-standard-te-cross-node-logs
+          path: ${{ runner.temp }}/hcu-standard-logs/*.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  test-store:
+    name: Test Mooncake Store with standard wheel
+    needs: test-te-standard
+    runs-on: [self-hosted, Linux, X64, hcu1]
+    timeout-minutes: 45
+    env:
+      HCU_TEST_IMAGE: "${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.HCU_DTK_VERSION }}-ubuntu22.04-py${{ vars.PYTHON_VERSION }}"
+      HCU_TEST_TARGET_HOST: github-nmz1
+      HCU_TEST_INITIATOR_HOST: github-nmz2
+      HCU_TEST_REMOTE_USER: github
+      HCU_STORE_ETCD_URL: "${{ vars.HCU_STORE_ETCD_URL }}"
+      HCU_STORE_PORT_RANGE_MIN: "20000"
+      HCU_STORE_PORT_RANGE_MAX: "29999"
+      HCU_CROSS_NODE_LOCK_TIMEOUT: "900"
+    steps:
+      - name: Checkout Store benchmark source
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
+          path: hcu-test-source
+
+      - name: Download standard wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: hcu-wheel-standard
+          path: ${{ runner.temp }}/hcu-artifacts/standard
+
+      - name: Configure DTK pip index
+        shell: bash
+        env:
+          DTK_VERSION: ${{ vars.HCU_DTK_VERSION }}
+          PYPI_URL: ${{ vars.PYPI_URL }}
+        run: |
+          set -Eeuo pipefail
+          : "${DTK_VERSION:?missing HCU_DTK_VERSION variable}" "${PYPI_URL:?missing PYPI_URL variable}"
+          dtk_ver="${DTK_VERSION//./}"
+          index_url="${PYPI_URL%/}/nightly/dtk${dtk_ver}/+simple/"
+          pip_host="${index_url#*://}"
+          {
+            echo "PIP_INDEX_URL=${index_url}"
+            echo "PIP_TRUSTED_HOST=${pip_host%%[:/]*}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Run Mooncake Store RDMA KV benchmark (run_store_kv_bench.sh)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          artifact_dir="${RUNNER_TEMP}/hcu-artifacts/standard"
+          mapfile -t wheels < <(find "${artifact_dir}" -maxdepth 1 -type f -name '*.whl' -print)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "Expected exactly one standard wheel, found ${#wheels[@]}" >&2
+            exit 1
+          fi
+          # The CI orchestrator starts etcd/master/client on both nodes, then
+          # runs scripts/hygon/run_store_kv_bench.sh inside the primary container.
+          bash hcu-test-source/scripts/hygon/run_hcu_store_kv_bench_ci.sh "${wheels[0]}"
+
+      - name: Upload Mooncake Store test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcu-store-kv-benchmark-logs
+          path: ${{ runner.temp }}/hcu-store-logs/*.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  hcu-pr-gate:
+    name: HCU PR Gate
+    if: always()
+    needs:
+      - authorize
+      - build-wheels
+      - test-te-standard
+      - test-store
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all builds and standard-wheel tests to pass
+        shell: bash
+        env:
+          AUTHORIZE_RESULT: ${{ needs.authorize.result }}
+          RUN_CI: ${{ needs.authorize.outputs.run_ci }}
+          BUILD_RESULT: ${{ needs.build-wheels.result }}
+          RDMA_TEST_RESULT: ${{ needs.test-te-standard.result }}
+          STORE_TEST_RESULT: ${{ needs.test-store.result }}
+        run: |
+          set -Eeuo pipefail
+
+          if [ "${AUTHORIZE_RESULT}" != "success" ]; then
+            echo "::error::HCU CI authorization failed (${AUTHORIZE_RESULT})."
+            exit 1
+          fi
+
+          if [ "${RUN_CI}" != "true" ]; then
+            echo "HCU CI was not requested for this event."
+            echo "Same-repository PRs run automatically; fork PRs require a"
+            echo "maintainer to apply the 'run-hygon-ci' label or re-run the workflow."
+            exit 0
+          fi
+
+          printf 'Build standard/shca wheels:     %s\n' "${BUILD_RESULT}"
+          printf 'Standard wheel RDMA test:       %s\n' "${RDMA_TEST_RESULT}"
+          printf 'Standard wheel Store benchmark: %s\n' "${STORE_TEST_RESULT}"
+
+          if [ "${BUILD_RESULT}" != "success" ] || \
+             [ "${RDMA_TEST_RESULT}" != "success" ] || \
+             [ "${STORE_TEST_RESULT}" != "success" ]; then
+            echo "::error::HCU PR validation failed or was skipped."
+            exit 1
+          fi
+
+          echo "Both wheels built successfully and all standard-wheel tests passed."
+
+  cleanup-label:
+    name: Cleanup HCU CI Label
+    if: >
+      always() &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'run-hygon-ci'
+    needs:
+      - hcu-pr-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Remove run-hygon-ci label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr edit "${PR_NUMBER}" \
+            --repo "${{ github.repository }}" \
+            --remove-label "run-hygon-ci" 2>/dev/null || true

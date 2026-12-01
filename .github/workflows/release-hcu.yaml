@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+name: Release HCU
+
+on:
+  push:
+    branches:
+      - v0.3.14_dev
+  workflow_dispatch:
+
+jobs:
+  publish:
+    name: Publish ${{ matrix.build_variant }} wheel (dtk${{ matrix.dtk.version }}-py${{ matrix.dtk.py }})
+    runs-on: [self-hosted, Linux, X64, bw1100]
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk.version }}-ubuntu22.04-py${{ matrix.dtk.py }}
+      options: >-
+        --volume /opt/hyhal:/opt/hyhal:ro
+        --device /dev/kfd:/dev/kfd
+        --device /dev/dri:/dev/dri
+        --cap-add=SYS_PTRACE
+        --privileged
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        build_variant: [standard, shca]
+        dtk:
+          # DTK 27.04 toolchain
+          - version: ${{ vars.HCU_DTK_2704_VERSION }}
+            py: ${{ vars.HCU_DTK_2704_PYTHON_VERSION }}
+          # Current toolchain
+          - version: ${{ vars.HCU_DTK_VERSION }}
+            py: ${{ vars.PYTHON_VERSION }}
+          # Previous toolchain
+          - version: ${{ vars.HCU_DTK_OLD_VERSION }}
+            py: ${{ vars.PYTHON_OLD_VERSION }}
+    env:
+      CI: "false"
+      FREE_BUILD_DIR: "0"
+      DTK_VERSION: ${{ matrix.dtk.version }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Mark workspace safe for git (container runs as root)
+        run: git config --global --add safe.directory '*'
+
+
+      - name: Build, repair and upload wheels
+        shell: bash
+        env:
+          BUILD_VARIANT: ${{ matrix.build_variant }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_TOKEN: ${{ secrets.DASHUB_CI_TOKEN }}
+          DASHUB_BASE: ${{ vars.DASHUB_BASE }}
+        run: |
+          DTK_VER="${DTK_VERSION//./}"
+          export PIP_INDEX_URL="${{ vars.PYPI_URL }}/nightly/dtk${DTK_VER}/+simple/"
+          export DEVPI_URL="${{ vars.PYPI_URL }}/"
+          PIP_HOST="${PIP_INDEX_URL#*://}"
+          export PIP_TRUSTED_HOST="${PIP_HOST%%[:/]*}"
+          export RESOURCE_SERVER_URL="${{ vars.RESOURCE_SERVER_URL }}"
+          export GOPROXY="${GOPROXY:-https://goproxy.cn,https://goproxy.io,direct}"
+          source /opt/dtk/env.sh
+          pip install patchelf==0.14.5
+          case "${BUILD_VARIANT}" in
+            standard) bash scripts/variant_build.sh --hylink --etcd ;;
+            shca) bash scripts/variant_build.sh --shca --hylink --etcd ;;
+            *) echo "Unknown build variant: ${BUILD_VARIANT}" >&2; exit 1 ;;
+          esac
+          pip install ciupload
+          CIUpload REPAIR --dtk_version ${DTK_VER} --git_commit $(git rev-parse --short=6 HEAD) --outputdir repaired -f mooncake-wheel/dist/*.whl
+          CIUpload NIGHTLY \
+            --devpi_url "${DEVPI_URL}" \
+            --password "${{ secrets.PYPI_PASSWORD }}" \
+            --dtk_version "${DTK_VER}" \
+            --record \
+            --repo "${GITHUB_WORKSPACE}" \
+            -f repaired/*.whl
+      - name: Cleanup environment
+        if: always()
+        run: |
+          rm -rf build mooncake-wheel/dist
